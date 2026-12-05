@@ -5,6 +5,8 @@ export const FEATURE_NAMES = [
   "ln_last", "ln_m3", "ln_m7", "slope7", "slope14", "spike", "ln_age",
   "age_le14", "age_le2", "fav_rate", "ln_fav_rate", "session", "ln_session",
   "ln_visits", "r2_7", "accel", "drift", "slope7_minus_drift",
+  "max_jump", "r2_14", "resid_sd14", "peak_pos", "stay", "clean_drift",
+  "slope14_minus_cd", "visits_per_day",
 ];
 
 const ln = Math.log;
@@ -28,17 +30,23 @@ export function quantile(a: number[], q: number): number {
   if (!a.length) return NaN;
   const s = [...a].sort((x, y) => x - y);
   const p = (s.length - 1) * q;
-  const lo = Math.floor(p);
-  const hi = Math.ceil(p);
+  const lo = Math.floor(p), hi = Math.ceil(p);
   return s[lo] + (s[hi] - s[lo]) * (p - lo);
 }
 
-// OLS fit of y against 0..n-1: returns slope and R^2.
-export function olsFit(y: number[]): { slope: number; r2: number } {
+export function trimmedMean(a: number[], trim = 0.1): number {
+  if (!a.length) return NaN;
+  const s = [...a].sort((x, y) => x - y);
+  const k = Math.floor(s.length * trim);
+  const sub = s.slice(k, s.length - k);
+  return sub.length ? mean(sub) : mean(s);
+}
+
+// OLS fit of y against 0..n-1: returns slope, R^2, and residual SD.
+export function olsFit(y: number[]): { slope: number; r2: number; residSd: number } {
   const n = y.length;
-  if (n < 2) return { slope: 0, r2: 0 };
-  const mx = (n - 1) / 2;
-  const my = mean(y);
+  if (n < 2) return { slope: 0, r2: 0, residSd: 0 };
+  const mx = (n - 1) / 2, my = mean(y);
   let sxy = 0, sxx = 0, syy = 0;
   for (let i = 0; i < n; i++) {
     const dx = i - mx, dy = y[i] - my;
@@ -46,7 +54,11 @@ export function olsFit(y: number[]): { slope: number; r2: number } {
   }
   const slope = sxy / sxx;
   const r2 = syy > 1e-12 ? (sxy * sxy) / (sxx * syy) : 0;
-  return { slope: fin(slope), r2: fin(r2) };
+  let sse = 0;
+  if (n >= 3) {
+    for (let i = 0; i < n; i++) { const e = y[i] - (my + slope * (i - mx)); sse += e * e; }
+  }
+  return { slope: fin(slope), r2: fin(r2), residSd: n >= 3 ? fin(Math.sqrt(sse / (n - 2))) : 0 };
 }
 
 export type Game = {
@@ -79,57 +91,82 @@ export function weekDrift(games: Game[]): number {
   return vals.length ? median(vals) : 0;
 }
 
-export function gameFeatures(g: Game, drift: number): number[] {
+// Spike-free week drift: 10% trimmed mean of 14-day log slope over non-spike games aged > 60.
+export function cleanWeekDrift(games: Game[]): number {
+  const sl: number[] = [];
+  for (const g of games) {
+    if (num(g.days_since_release, 0) <= 60) continue;
+    const d = cleanDaily(g);
+    if (d.length < 2 || !d.every((v) => v > 0)) continue;
+    const logs = d.map((v) => ln(v));
+    let mj = 0;
+    for (let i = 1; i < logs.length; i++) mj = Math.max(mj, logs[i] - logs[i - 1]);
+    if (mj < 1.2) sl.push(olsFit(logs).slope);
+  }
+  return sl.length >= 3 ? trimmedMean(sl, 0.1) : NaN;
+}
+
+export function gameFeatures(g: Game, drift: number, cleanDrift = 0): number[] {
   const d = cleanDaily(g);
   const n = d.length;
   const age = Math.max(1, num(g.days_since_release, 1));
   const active = Math.max(1, Math.min(n, age, 14));
   const act = n ? d.slice(n - active) : [0];
   const lastK = (k: number) => act.slice(Math.max(0, act.length - k));
-  const last = act[act.length - 1];
-  const m3 = mean(lastK(3));
-  const m7 = mean(lastK(7));
+  const last = act[act.length - 1], m3 = mean(lastK(3)), m7 = mean(lastK(7));
   const logs = act.map((v) => ln(1 + v));
   const f7 = olsFit(logs.slice(Math.max(0, logs.length - 7)));
   const f14 = olsFit(logs.slice(Math.max(0, logs.length - 14)));
-  const mx = Math.max(...act);
-  // days -7..-4 (indices n-7..n-4), restricted to active days
+  let mx = act[0], mxIdx = 0;
+  for (let i = 1; i < act.length; i++) if (act[i] >= mx) { mx = act[i]; mxIdx = i; }
+  const peakPos = act.length > 1 ? mxIdx / (act.length - 1) : 1;
+  let maxJump = 0;
+  for (let i = 1; i < logs.length; i++) maxJump = Math.max(maxJump, logs[i] - logs[i - 1]);
   const prev: number[] = [];
   for (let i = act.length - 7; i <= act.length - 4; i++) if (i >= 0) prev.push(act[i]);
   const visits = Math.max(0, num(g.visits, 0));
   const fav = Math.max(0, num(g.favorites, 0));
   const favRate = visits > 0 ? Math.min(1, fav / visits) : 0;
   const sess = Math.max(0, num(g.avg_session_min, 0));
+  const cd = fin(cleanDrift, 0);
+  const stay = ln(favRate + 0.001) + ln(sess + 0.1);
+  const vPerDay = ln((visits + 1) / (age * (m7 + 1)));
   return [
     ln(1 + last), ln(1 + m3), ln(1 + m7), f7.slope, f14.slope,
     ln((mx + 1) / (m3 + 1)), ln(age), age <= 14 ? 1 : 0, age <= 2 ? 1 : 0,
     favRate, ln(favRate + 0.001), sess, ln(sess + 0.1), ln(1 + visits), f7.r2,
     ln((m3 + 1) / (mean(prev) + 1)), drift, f7.slope - drift,
+    maxJump, f14.r2, f14.residSd, peakPos, stay, cd, f14.slope - cd, vPerDay,
   ].map((v) => fin(v));
 }
 
-export function snapshotFeatures(games: Game[]): { drift: number; X: number[][] } {
+export function snapshotFeatures(games: Game[]): { drift: number; cleanDrift: number; X: number[][] } {
   const drift = weekDrift(games);
-  return { drift, X: games.map((g) => gameFeatures(g, drift)) };
+  const cd0 = cleanWeekDrift(games);
+  const cleanDrift = Number.isFinite(cd0) ? cd0 : 0;
+  return { drift, cleanDrift, X: games.map((g) => gameFeatures(g, drift, cleanDrift)) };
 }
 
-// Week signals E (established 14-day log slope median) and Y (p90 slope of young games).
-// A signal backed by too few games is NaN, so it casts no vote in classifyWeek.
-export function weekSignals(games: Game[]): { E: number; Y: number; nE: number; nY: number } {
-  const est: number[] = [], young: number[] = [];
+// Week signals: E = spike-free trimmed mean slope (age > 60, maxJump < 1.2), Y = p90 slope (age 15..60).
+export function weekSignals(games: Game[]): { E: number; Eold: number; Y: number; nE: number; nY: number } {
+  const est: number[] = [], clean: number[] = [], young: number[] = [];
   for (const g of games) {
     const d = cleanDaily(g);
     if (d.length < 2 || !d.every((v) => v > 0)) continue;
-    const s = olsFit(d.map((v) => ln(v))).slope;
-    const age = num(g.days_since_release, 0);
-    const vis = num(g.visits, 0);
+    const logs = d.map((v) => ln(v));
+    const s = olsFit(logs).slope;
+    let mj = 0;
+    for (let i = 1; i < logs.length; i++) mj = Math.max(mj, logs[i] - logs[i - 1]);
+    const age = num(g.days_since_release, 0), vis = num(g.visits, 0);
     if (vis >= 25000 && age > 60) est.push(s);
+    if (age > 60 && mj < 1.2) clean.push(s);
     if (age >= 15 && age <= 60) young.push(s);
   }
   return {
-    E: est.length >= 3 ? median(est) : NaN,
+    E: clean.length >= 3 ? trimmedMean(clean, 0.1) : NaN,
+    Eold: est.length >= 3 ? median(est) : NaN,
     Y: young.length >= 5 ? quantile(young, 0.9) : NaN,
-    nE: est.length, nY: young.length,
+    nE: clean.length, nY: young.length,
   };
 }
 
@@ -151,12 +188,10 @@ export function classifyWeek(E: number, Y: number, M: number, p: Policy): { type
   return { type: "normal", k: p.kNormal };
 }
 
-// Margin of predicted ln(1+future30) over what is needed to reach 100k.
 export function margin(pred: number, visits: number): number {
   return pred - ln(1 + Math.max(0, 100000 - visits));
 }
 
-// Pick ids: eligible games sorted by margin desc (ties by id), top k.
 export function rankIds(games: Game[], preds: number[], k: number): { ids: string[]; top: number } {
   const c: { id: string; m: number }[] = [];
   const seen = new Set<string>();
