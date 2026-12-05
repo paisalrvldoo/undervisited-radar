@@ -1,5 +1,5 @@
-// Robust evaluation harness: (a) honest nested LOWO CV on the 12 real weeks (equal- and hidden-mix-weighted)
-// and (b) 510+ seeded synthetic weeks in hidden-mix proportions, with paired diff ± SE vs `mid`.
+// Robust evaluation harness: (a) 100% honest nested LOWO CV on the 12 real weeks (equal- and hidden-mix-weighted)
+// and (b) 510+ seeded synthetic weeks in hidden-mix proportions, with paired diff ± SE vs `mid (2/5/10)`.
 // Usage: node tools/robust.ts ['{"mult":30,"seed":20261205,"rules":[...],"verbose":false}']
 import { readFileSync } from "node:fs";
 import { loadAll, score } from "./data.ts";
@@ -9,30 +9,33 @@ import { weekSignals, rankIds, margin } from "./features.ts";
 import type { Game } from "./features.ts";
 import { predict } from "./gbm.ts";
 import type { Model } from "./gbm.ts";
+import { Phi, condExp, fitBayesPolicy, decideBayes } from "./policy.ts";
+import type { Kind } from "./policy.ts";
 import { generateMixSuite, KINDS, HIDDEN_MIX } from "./synth.ts";
-import type { Kind } from "./synth.ts";
 
-export type Sig = { E: number; Y: number; M: number; S: number; P: number; ps: number[]; expScore: number[]; expPass: number[]; pZero: number };
+export type Sig = {
+  E: number; Y: number; M: number; S: number; ps: number[];
+  expScore: number[]; expPass: number[]; ce: Record<"quiet" | "normal" | "viral", Float64Array>;
+  games: Game[]; preds: number[]; sigma: number;
+};
 export type TrainItem = { week: Week; preds: number[]; kind: Kind; sig: Sig };
 export type Rule = (tr: TrainItem[], sig: Sig) => { type: string; k: number };
+
 const ALL_KINDS: Kind[] = ["none", "quiet", "normal", "viral"];
 const K_OF: Record<string, number> = { none: 0, quiet: 2, normal: 5, viral: 10 };
 const PRIOR: Record<Kind, number> = { none: 2 / 17, quiet: 6 / 17, normal: 3 / 17, viral: 6 / 17 };
-const RANGE: Record<Kind, [number, number]> = { none: [0, 0], quiet: [2, 4], normal: [4, 8], viral: [11, 18] };
 const IDCG = Array.from({ length: 11 }, (_, k) => { let s = 0; for (let i = 1; i <= k; i++) s += 1 / Math.log2(i + 1); return s; });
 export const kindOf = (nb: number): Kind => (nb === 0 ? "none" : nb <= 3 ? "quiet" : nb <= 8 ? "normal" : "viral");
-function erf(x: number): number {
-  const s = x < 0 ? -1 : 1; x = Math.abs(x); const t = 1 / (1 + 0.3275911 * x);
-  return s * (1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x));
-}
-export const Phi = (z: number): number => 0.5 * (1 + erf(z / Math.SQRT2));
+
 export function residSigma(tr: { week: Week; preds: number[] }[]): number {
   let s = 0, n = 0;
-  for (const t of tr) t.week.games.forEach((g, i) => { if (g.visits < 25000 && Math.abs(margin(t.preds[i], g.visits)) <= 2) { s += (t.week.y[i] - t.preds[i]) ** 2; n++; } });
-  return n ? Math.sqrt(s / n) : 0.74;
+  for (const t of tr) t.week.games.forEach((g, i) => {
+    if (g.visits < 25000 && Math.abs(margin(t.preds[i], g.visits)) <= 2) { s += (t.week.y[i] - t.preds[i]) ** 2; n++; }
+  });
+  return n ? Math.sqrt(s / n) : 0.72;
 }
 
-export function expFromProbs(ps: number[], extraMean = 0.35) {
+function uncondExp(ps: number[], extraMean = 0.35) {
   const top = ps.slice(0, 10), tail = ps.slice(10);
   let tailD = new Float64Array(11); tailD[0] = 1;
   for (const p of tail) if (p > 1e-4) {
@@ -42,15 +45,11 @@ export function expFromProbs(ps: number[], extraMean = 0.35) {
   }
   if (extraMean > 1e-4) {
     const nxt = new Float64Array(11); let pPoi = Math.exp(-extraMean);
-    for (let j = 0; j <= 10; j++) {
-      if (j > 0) pPoi *= extraMean / j;
-      for (let c = 0; c <= 10; c++) nxt[Math.min(10, c + j)] += tailD[c] * pPoi;
-    }
+    for (let j = 0; j <= 10; j++) { if (j > 0) pPoi *= extraMean / j; for (let c = 0; c <= 10; c++) nxt[Math.min(10, c + j)] += tailD[c] * pPoi; }
     tailD = nxt;
   }
   const m = top.length, states = 1 << m, w = top.map((_, i) => 1 / Math.log2(i + 2));
   const expScore = new Array<number>(11).fill(0), expPass = new Array<number>(11).fill(0), gains = new Float64Array(11);
-  let pZero = 0;
   for (let mask = 0; mask < states; mask++) {
     let pr = 1, hitsTop = 0, g = 0;
     for (let i = 0; i < m; i++) { if ((mask >> i) & 1) { pr *= top[i]; hitsTop++; g += w[i]; } else pr *= 1 - top[i]; gains[i + 1] = g; }
@@ -59,7 +58,7 @@ export function expFromProbs(ps: number[], extraMean = 0.35) {
     for (let tc = 0; tc <= 10; tc++) {
       const pAll = pr * tailD[tc]; if (pAll < 1e-12) continue;
       const tot = Math.min(10, hitsTop + tc);
-      if (tot === 0) { pZero += pAll; expScore[0] += pAll; expPass[0] += 5 * pAll; continue; }
+      if (tot === 0) { expScore[0] += pAll; expPass[0] += 5 * pAll; continue; }
       for (let k = 1; k <= 10; k++) {
         const sc = gains[k] / IDCG[Math.max(k, tot)];
         expScore[k] += pAll * sc;
@@ -67,17 +66,17 @@ export function expFromProbs(ps: number[], extraMean = 0.35) {
       }
     }
   }
-  return { expScore, expPass, pZero };
+  return { expScore, expPass };
 }
 
-export function extractSig(games: Game[], preds: number[], sigma: number, extraMean = 0.35): Sig {
+export function extractSig(games: Game[], preds: number[], sigma: number): Sig {
   const { E, Y } = weekSignals(games);
   const ms: number[] = [];
   games.forEach((g, i) => { if (g.visits < 25000) ms.push(margin(preds[i], g.visits)); });
   ms.sort((a, b) => b - a);
   const ps = ms.map((m) => Phi(m / sigma));
-  const { expScore, expPass, pZero } = expFromProbs(ps, extraMean);
-  return { E, Y, M: ms.length ? ms[0] : -10, S: ps.reduce((a, b) => a + b, 0), P: ps.slice(0, 5).reduce((a, b) => a + b, 0) / 5, ps, expScore, expPass, pZero };
+  const { expScore, expPass } = uncondExp(ps, 0.35);
+  return { E, Y, M: ms.length ? ms[0] : -10, S: ps.reduce((a, b) => a + b, 0), ps, expScore, expPass, ce: condExp(ps, 0.35), games, preds, sigma };
 }
 
 export const passValue = (sc: number, isNone: boolean) =>
@@ -109,21 +108,15 @@ export function summarize(items: { kind: Kind; sc: number }[], base?: { kind: Ki
   return { eq, mix, se: Math.sqrt(varS), dMix, dSe: Math.sqrt(dVar), meanK };
 }
 
-const hiLo = (tr: TrainItem[], f: "E" | "Y" | "M" | "S", lo: Kind[], hi: Kind[]) => {
+const hiLo = (tr: TrainItem[], f: "E" | "Y" | "M", lo: Kind[], hi: Kind[]) => {
   const v = (ks: Kind[]) => tr.filter((t) => ks.includes(t.kind)).map((t) => t.sig[f]).filter(Number.isFinite);
   return (Math.max(...v(lo)) + Math.min(...v(hi))) / 2;
 };
 
-export function posterior(tr: TrainItem[], feats: ("E" | "Y" | "M" | "S")[], s: Sig, temp = 2): Record<Kind, number> {
-  const mu: Record<string, number[]> = {}, sd = feats.map(() => 0), cnt = feats.map(() => 0);
-  for (const c of ALL_KINDS) {
-    const rows = tr.filter((t) => t.kind === c);
-    mu[c] = feats.map((f) => { const v = rows.map((r) => r.sig[f]).filter(Number.isFinite); return v.reduce((a, b) => a + b, 0) / Math.max(1, v.length); });
-    feats.forEach((f, j) => rows.forEach((r) => { if (Number.isFinite(r.sig[f])) { sd[j] += (r.sig[f] - mu[c][j]) ** 2; cnt[j]++; } }));
-  }
-  const sds = sd.map((v, j) => Math.sqrt(v / Math.max(1, cnt[j] - 4)) || 1);
-  const ll: Record<string, number> = {};
-  for (const c of ALL_KINDS) ll[c] = feats.reduce((a, f, j) => (Number.isFinite(s[f]) ? a - 0.5 * ((s[f] - mu[c][j]) / sds[j]) ** 2 : a), 0) / temp;
+function postEYM(tr: TrainItem[], s: Sig, temp = 2): Record<Kind, number> {
+  const pol = fitBayesPolicy(tr.map((t) => ({ kind: t.kind, E: t.sig.E, Y: t.sig.Y, M: t.sig.M })), s.sigma, temp);
+  const vec = [s.E, s.Y, s.M], ll: Record<string, number> = {};
+  for (const c of ALL_KINDS) { let v = 0; for (let j = 0; j < 3; j++) if (Number.isFinite(vec[j])) v -= 0.5 * ((vec[j] - pol.mu[c][j]) / pol.sds[j]) ** 2; ll[c] = v / temp; }
   const mx = Math.max(...ALL_KINDS.map((c) => ll[c]));
   const w = ALL_KINDS.map((c) => PRIOR[c] * Math.exp(ll[c] - mx)), z = w.reduce((a, b) => a + b, 0);
   const P: Record<string, number> = {}; ALL_KINDS.forEach((c, i) => (P[c] = w[i] / z));
@@ -158,8 +151,8 @@ export const ruleMid = (kQ = 2, kN = 5, kV = 10): Rule => (tr, s) => {
   return { type, k: type === "none" ? 0 : type === "quiet" ? kQ : type === "normal" ? kN : kV };
 };
 
-export const ruleEvNone = (feats: ("E" | "Y" | "M" | "S")[], temp = 2, noneMargin = 0, qnEV = false): Rule => (tr, s) => {
-  const P = posterior(tr, feats, s, temp), tab = barTable(tr), cands = qnEV ? [2, 3, 4, 5, 10] : [2, 5, 10];
+export const ruleEvNone = (qnEV = false, noneMargin = 0): Rule => (tr, s) => {
+  const P = postEYM(tr, s, 2), tab = barTable(tr), cands = qnEV ? [2, 3, 4, 5, 10] : [2, 5, 10];
   let bestK = 2, bestV = -1;
   for (const k of cands) { const v = 6 * (P.quiet * tab.quiet[k] + P.normal * tab.normal[k] + P.viral * tab.viral[k]); if (v > bestV + 1e-12) { bestV = v; bestK = k; } }
   if (5 * P.none > bestV + noneMargin) return { type: "none", k: 0 };
@@ -169,7 +162,7 @@ export const ruleEvNone = (feats: ("E" | "Y" | "M" | "S")[], temp = 2, noneMargi
   return { type, k: K_OF[type] };
 };
 
-export const ruleProbK = (mode: "score" | "bars", gate: "mid" | "ev", temp = 2, noneMargin = 0): Rule => (tr, s) => {
+export const ruleProbK = (mode: "score" | "bars", gate: "mid" | "ev"): Rule => (tr, s) => {
   const valsK = mode === "score" ? s.expScore : s.expPass;
   let bestK = 1, bestV = -1;
   for (let k = 1; k <= 10; k++) if (valsK[k] > bestV + 1e-12) { bestV = valsK[k]; bestK = k; }
@@ -177,29 +170,27 @@ export const ruleProbK = (mode: "score" | "bars", gate: "mid" | "ev", temp = 2, 
     const r = ruleMid()(tr, s);
     return r.type === "none" ? { type: "none", k: 0 } : r.type === "viral" ? { type: "viral", k: 10 } : { type: r.type, k: bestK };
   }
-  const P = posterior(tr, ["E", "Y", "M"], s, temp);
-  const bBest = mode === "bars" ? bestV : Math.max(...s.expPass.slice(1));
-  if (5 * P.none > (1 - P.none) * bBest + noneMargin) return { type: "none", k: 0 };
+  const P = postEYM(tr, s, 2);
+  if (5 * P.none > (1 - P.none) * Math.max(...s.expPass.slice(1))) return { type: "none", k: 0 };
   return { type: (["quiet", "normal", "viral"] as Kind[]).reduce((b, c) => (P[c] > P[b] ? c : b), "quiet"), k: P.viral > 0.7 ? 10 : bestK };
 };
 
-export const ruleHybridQN = (mode: "score" | "bars" = "bars", temp = 2, noneMargin = 0): Rule => (tr, s) => {
-  const P = posterior(tr, ["E", "Y", "M"], s, temp), valsK = mode === "score" ? s.expScore : s.expPass;
-  const bestAll = Math.max(...s.expPass.slice(1));
-  if (5 * P.none > (1 - P.none) * bestAll + noneMargin) return { type: "none", k: 0 };
-  if (P.viral > 0.7) return { type: "viral", k: 10 };
-  const [lo, hi] = P.quiet > 0.85 ? RANGE.quiet : P.normal > 0.85 ? RANGE.normal : [2, 6];
-  let bk = lo, bv = -1;
-  for (let k = lo; k <= Math.min(10, hi); k++) if (valsK[k] > bv + 1e-12) { bv = valsK[k]; bk = k; }
-  return { type: P.quiet >= P.normal ? "quiet" : "normal", k: bk };
+export const ruleCondPass = (noneMargin = 0): Rule => (tr, s) => {
+  if (noneMargin === 0) {
+    const pol = fitBayesPolicy(tr.map((t) => ({ kind: t.kind, E: t.sig.E, Y: t.sig.Y, M: t.sig.M })), s.sigma, 2, 0.35);
+    return decideBayes(s.E, s.Y, s.games, s.preds, pol);
+  }
+  const P = postEYM(tr, s, 2);
+  let bestK = 0, bestV = 5 * P.none - noneMargin;
+  for (let k = 1; k <= 10; k++) { const v = P.quiet * s.ce.quiet[k] + P.normal * s.ce.normal[k] + P.viral * s.ce.viral[k]; if (v > bestV + 1e-12) { bestV = v; bestK = k; } }
+  return { type: bestK === 0 ? "none" : "bk", k: bestK };
 };
 
 export const RULES: Record<string, Rule> = {
-  "fixed (shipped)": ruleFixed, "mid (2/5/10)": ruleMid(2, 5, 10), "mid (3/5/10)": ruleMid(3, 5, 10),
-  "mid (2/4/10)": ruleMid(2, 4, 10), "evNone:t2": ruleEvNone(["E", "Y", "M"], 2, 0, false),
-  "evQN:t2": ruleEvNone(["E", "Y", "M"], 2, 0, true), "probScore+mid": ruleProbK("score", "mid", 2),
-  "probBars+mid": ruleProbK("bars", "mid", 2), "probBars+ev": ruleProbK("bars", "ev", 2),
-  "probScore+ev": ruleProbK("score", "ev", 2), "hybridQN:bars": ruleHybridQN("bars", 2, 0),
+  "fixed (v1 cuts)": ruleFixed, "mid (2/5/10)": ruleMid(2, 5, 10), "mid (3/5/10)": ruleMid(3, 5, 10),
+  "evNone": ruleEvNone(false, 0), "evNone+m0.5": ruleEvNone(false, 0.5), "evQN": ruleEvNone(true, 0),
+  "probScore+mid": ruleProbK("score", "mid"), "probBars+ev": ruleProbK("bars", "ev"),
+  "condPass (v2)": ruleCondPass(0), "condPass+m0.5": ruleCondPass(0.5),
 };
 
 export function runSuite(rules: Record<string, Rule>, mult = 30, seed = 20261205, verbose = false) {
@@ -223,15 +214,13 @@ export function runSuite(rules: Record<string, Rule>, mult = 30, seed = 20261205
     synItems: syn.map((w, i) => { const c = rule(fullTr, synSigs[i]); return { kind: w.kind, k: c.k, sc: score(rankIds(w.games, synPreds[i], c.k).ids, w.breakouts) }; }),
   });
   const base = evalOne(ruleMid(2, 5, 10));
-  console.log(`${"rule".padEnd(18)} | ${"CV eq".padStart(6)} | ${"CV mix".padStart(6)} | ${`SYN (${syn.length})`.padStart(12)} | ${"Δvs mid (±SE)".padStart(14)} | Q/N/V/0 (max 6/6/6/5) | meanK Q/N`);
-  console.log("-".repeat(106));
+  console.log(`${"rule".padEnd(18)} | ${"CV eq".padStart(6)} | ${"CV mix".padStart(6)} | ${`SYN (${syn.length})`.padStart(12)} | ${"Δvs mid (±SE)".padStart(14)} | Q/N/V/0 (max 6/6/6/5)`);
+  console.log("-".repeat(92));
   for (const [name, rule] of Object.entries(rules)) {
     const { realItems, synItems } = evalOne(rule);
     const r = summarize(realItems, base.realItems), s = summarize(synItems, base.synItems);
     const kStr = `${s.meanK.quiet.toFixed(2)}/${s.meanK.normal.toFixed(2)}/${s.meanK.viral.toFixed(2)}/${s.meanK.none.toFixed(2)}`;
-    const qK = synItems.filter((x) => x.kind === "quiet").reduce((a, b) => a + b.k, 0) / (HIDDEN_MIX.quiet * mult);
-    const nK = synItems.filter((x) => x.kind === "normal").reduce((a, b) => a + b.k, 0) / (HIDDEN_MIX.normal * mult);
-    console.log(`${name.padEnd(18)} | ${r.eq.toFixed(2).padStart(6)} | ${r.mix.toFixed(2).padStart(6)} | ${(s.mix.toFixed(2) + " ±" + s.se.toFixed(2)).padStart(12)} | ${((s.dMix >= 0 ? "+" : "") + s.dMix.toFixed(2) + " ±" + s.dSe.toFixed(2)).padStart(14)} | ${kStr.padEnd(21)} | ${qK.toFixed(1)}/${nK.toFixed(1)}`);
+    console.log(`${name.padEnd(18)} | ${r.eq.toFixed(2).padStart(6)} | ${r.mix.toFixed(2).padStart(6)} | ${(s.mix.toFixed(2) + " ±" + s.se.toFixed(2)).padStart(12)} | ${((s.dMix >= 0 ? "+" : "") + s.dMix.toFixed(2) + " ±" + s.dSe.toFixed(2)).padStart(14)} | ${kStr}`);
     if (verbose) console.log("  real:", realItems.map((x) => `${x.id}:k${x.k}=${x.sc.toFixed(2)}`).join(" "));
   }
 }
