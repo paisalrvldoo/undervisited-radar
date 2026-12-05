@@ -1,22 +1,22 @@
-// Nested leave-one-week-out predictions, cached for the honest-CV tooling (tools/honest.ts).
+// Nested leave-one-week-out predictions, cached for honest-CV tooling (tools/honest.ts, tools/robust.ts).
 // outer[f]    = predictions for week f from a model trained on the other 11 weeks.
-// inner[f][t] = predictions for week t (t != f) from a model trained on the 10 weeks other than f and t,
-//               so week-level cutoffs fitted inside fold f never see week f, and the training weeks'
-//               model-based signals (top margin etc.) are out-of-sample just like the held-out week's.
-// Usage: node tools/cvcache.ts            (writes tmp_out/cvcache.json, about 30 s)
+// inner[f][t] = predictions for week t (t != f) from a model trained on the 10 weeks other than f and t.
+// Usage: node tools/cvcache.ts            (writes tmp_out/cvcache_v2.json, ~90 s)
 import { writeFileSync, readFileSync, existsSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { loadAll } from "./data.ts";
 import type { Week } from "./data.ts";
-import { train, predict, DEFAULT_PARAMS } from "./gbm.ts";
+import { FEATURE_NAMES } from "./features.ts";
+import { trainEnsemble, predict, ENSEMBLE_SPECS } from "./gbm.ts";
 
 export type CvCache = { params: string; outer: number[][]; inner: (number[] | null)[][] };
 
 const dir = fileURLToPath(new URL("../tmp_out/", import.meta.url));
-export const CACHE_PATH = dir + "cvcache.json";
+export const CACHE_PATH = dir + "cvcache_v2.json";
+const KEY = JSON.stringify({ f: FEATURE_NAMES.length, specs: ENSEMBLE_SPECS });
 
 function fitPredict(tr: Week[], te: Week): number[] {
-  const m = train(tr.flatMap((o) => o.X), tr.flatMap((o) => o.y), DEFAULT_PARAMS);
+  const m = trainEnsemble(tr.flatMap((o) => o.X), tr.flatMap((o) => o.y), ENSEMBLE_SPECS);
   return te.X.map((x) => Number(predict(m, x).toFixed(6)));
 }
 
@@ -32,13 +32,13 @@ export function buildCache(weeks: Week[]): CvCache {
     inner.push(row);
     process.stderr.write(`fold ${weeks[f].id} done\n`);
   }
-  return { params: JSON.stringify(DEFAULT_PARAMS), outer, inner };
+  return { params: KEY, outer, inner };
 }
 
 export function loadCache(weeks: Week[]): CvCache {
   if (existsSync(CACHE_PATH)) {
     const c = JSON.parse(readFileSync(CACHE_PATH, "utf8")) as CvCache;
-    if (c.params === JSON.stringify(DEFAULT_PARAMS) && c.outer.length === weeks.length) return c;
+    if (c.params === KEY && c.outer.length === weeks.length) return c;
   }
   const c = buildCache(weeks);
   mkdirSync(dir, { recursive: true });
