@@ -114,7 +114,8 @@ export function snapshotFeatures(games: Game[]): { drift: number; X: number[][] 
 }
 
 // Week signals E (established 14-day log slope median) and Y (p90 slope of young games).
-export function weekSignals(games: Game[]): { E: number; Y: number } {
+// A signal backed by too few games is NaN, so it casts no vote in classifyWeek.
+export function weekSignals(games: Game[]): { E: number; Y: number; nE: number; nY: number } {
   const est: number[] = [], young: number[] = [];
   for (const g of games) {
     const d = cleanDaily(g);
@@ -126,8 +127,9 @@ export function weekSignals(games: Game[]): { E: number; Y: number } {
     if (age >= 15 && age <= 60) young.push(s);
   }
   return {
-    E: est.length ? median(est) : 0,
-    Y: young.length ? quantile(young, 0.9) : 0.1,
+    E: est.length >= 3 ? median(est) : NaN,
+    Y: young.length >= 5 ? quantile(young, 0.9) : NaN,
+    nE: est.length, nY: young.length,
   };
 }
 
