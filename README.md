@@ -1,0 +1,72 @@
+# Undervisited Radar
+
+Entry for the make.fun bounty
+[Undervisited Radar: Rank the Next Roblox Breakout](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4).
+
+## What it does
+
+`main.ts` reads each snapshot `<id>.in` from the input dir and writes `<id>.out` with
+`{"ranked":[...]}`: up to 10 eligible games (visits < 25,000) that it expects to reach
+100,000 total visits within 30 days, the likeliest first.
+
+1. **Per-game features** (`tools/features.ts`). Active days are the days since release, capped at 14.
+   The features are: log last day, log mean of the last 3 and last 7 days, OLS slopes of
+   log daily visits over the last 7 and 14 days, a spike ratio, log age, flags for age ≤ 14
+   and age ≤ 2, the favorite rate and its log, session length and its log, log visits, the
+   R² of the 7-day fit, an acceleration ratio, the week drift (median log change from the
+   first week to the last over established games), and slope7 minus that drift.
+2. **Model** (`tools/gbm.ts`). Gradient boosted regression trees with squared loss that
+   predict `y = ln(1 + future30)`. Settings: 200 trees, learning rate 0.1, up to 12 leaves
+   per tree (best-first growth), at least 30 samples per leaf, 64 quantile bins.
+   Games are ranked by the margin `pred − ln(1 + 100000 − visits)`.
+3. **Week type** sets how many ids are output. E is the median 14-day log slope of
+   established games, Y is the 90th percentile slope of games aged 15–60 days, and M is
+   the top margin. If at least 2 of `E < −0.016`, `Y < 0.075`, `M < −0.44` hold, the week
+   is a **none** week and the output is `[]`. Otherwise `E > 0.015` means **viral** (top 10),
+   `E < −0.001` means **quiet** (top 2), and anything else is **normal** (top 5).
+   A signal backed by too few games (as in the short 2-game example) casts no vote.
+
+Any error writes `{"ranked":[]}`. The output is deterministic and a run takes about 0.1 s.
+
+## How to run
+
+```sh
+node main.ts                                   # /input -> /output
+MAKEFUN_INPUT_DIR=in MAKEFUN_OUTPUT_DIR=out node main.ts
+node tools/train.ts       # refit model.json on the 12 practice snapshots
+node tools/eval.ts        # leave-one-snapshot-out CV ('{"sweep":true}' sweeps K)
+node tools/devcheck.ts    # run main.ts + the kit checker on all 13 examples
+```
+
+The tools read the kit from `/workspace/radar/kit/examples`; set `KIT_DIR` to use another location.
+Requires Node 22.18+ and has no dependencies.
+
+## How it was trained
+
+The trees are fitted on every game of the 12 practice snapshots (3,608 rows), including games
+at or above 25,000 visits. The label is each game's visits over the next 30 days, taken from
+the kit's `outcomes`.
+The tree count and leaf count were picked by leave-one-snapshot-out CV over
+{60,100,150,200} × {6,8,12,15}. 200 × 12 had the best estimate and close to the lowest RMSE.
+K per week type was swept, and 2/5/10 stayed best.
+
+| week | kind | breakouts | CV score | bars 0.2/0.4/0.6 |
+|---|---|---|---|---|
+| p01 | quiet | 2 | 0.613 | PPP |
+| p02 | quiet | 2 | 0.613 | PPP |
+| p03 | quiet | 3 | 0.765 | PPP |
+| p04 | normal | 5 | 0.485 | PP. |
+| p05 | normal | 4 | 0.699 | PPP |
+| p06 | normal | 7 | 0.412 | PP. |
+| p07 | viral | 15 | 0.707 | PPP |
+| p08 | viral | 14 | 0.757 | PPP |
+| p09 | viral | 16 | 0.684 | PPP |
+| p10–p12 | none | 0 | 1.000 | pass |
+
+CV RMSE is 0.552 and all 12 week types are classified correctly. Bar passes are 25/27 and
+none weeks pass 3/3. The estimated hidden score is **93.3 / 100**. With the full model,
+the kit checker passes all 13 public examples.
+
+## License
+
+MIT, see `LICENSE`.
