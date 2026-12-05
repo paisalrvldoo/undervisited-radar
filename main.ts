@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { snapshotFeatures, weekSignals, classifyWeek, rankIds, DEFAULT_POLICY } from "./tools/features.ts";
 import { predict } from "./tools/gbm.ts";
 import type { Model } from "./tools/gbm.ts";
+import { decideBayes } from "./tools/policy.ts";
 
 const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
@@ -24,9 +25,10 @@ function solve(text: string, model: any): string[] {
   const { X } = snapshotFeatures(games);
   const preds = X.map((x) => predict(m, x));
   const { E, Y } = weekSignals(games);
-  const M = rankIds(games, preds, 1).top;
-  const c = classifyWeek(E, Y, M, { ...DEFAULT_POLICY, ...(model.policy || {}) });
-  return rankIds(games, preds, Math.min(10, c.k)).ids;
+  const k = model.bayes
+    ? decideBayes(E, Y, games, preds, model.bayes).k
+    : classifyWeek(E, Y, rankIds(games, preds, 1).top, { ...DEFAULT_POLICY, ...(model.policy || {}) }).k;
+  return rankIds(games, preds, Math.min(10, k)).ids;
 }
 
 function main(): void {
