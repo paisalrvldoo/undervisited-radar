@@ -7,7 +7,8 @@ export type GbmParams = {
   nTrees: number; lr: number; maxLeaves: number; minLeaf: number; bins: number;
 };
 
-export const DEFAULT_PARAMS: GbmParams = { nTrees: 100, lr: 0.1, maxLeaves: 8, minLeaf: 30, bins: 64 };
+// Tuned by LOSO CV (tools/eval.ts): 200 trees x 12 leaves beat the 100 x 8 recipe (93.3 vs 83.3 est.).
+export const DEFAULT_PARAMS: GbmParams = { nTrees: 200, lr: 0.1, maxLeaves: 12, minLeaf: 30, bins: 64 };
 
 const r5 = (x: number): number => Number(x.toPrecision(5));
 
