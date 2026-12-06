@@ -1,6 +1,11 @@
 import{readdirSync,readFileSync,writeFileSync,mkdirSync}from"node:fs"
 const E=process.env,I=E.MAKEFUN_INPUT_DIR||"/input",O=E.MAKEFUN_OUTPUT_DIR||"/output"
-const J=JSON.parse(readFileSync(new URL("model.json",import.meta.url),"utf8")),B=J.bayes
+let[t,s,l]=readFileSync(new URL("m",import.meta.url),"utf8").split("\n"),p=0,q=0
+t=t.split(";").map(r=>{let[d,v]=r.split(":"),c=0;return v.split(",").map(x=>(c+=+x)/10**d)})
+l=l.split(",")
+const R=()=>{let c=s.charCodeAt(p++)-97;return c<0?l[q++]/1e4:[c,t[c][s.charCodeAt(p++)-48],R(),R()]}
+const J=[]
+while(p<s.length)J.push(R())
 const L=Math.log,M=Math.max,N=Math.min
 const z=x=>isFinite(x)?x:0
 const n=(x,d)=>isFinite(x=+x)?x:d
@@ -92,8 +97,8 @@ let q=b[0],o=0,j=0,i,v=M(0,n(x.visits,0)),w=M(0,n(x.favorites,0)),fr=v>0?N(1,w/v
 for(i=1;i<l;i++){if(b[i]>=q){q=b[i];o=i}j=M(j,u[i]-u[i-1])}
 let R=L(fr+.001),T=L(s+.1)
 let X=[L(1+b[l-1]),L(1+m3),L(1+m7),f[0],h[0],L((q+1)/(m3+1)),L(a),a<=14?1:0,a<=2?1:0,fr,R,s,T,L(1+v),f[1],L((m3+1)/(A(b.slice(M(0,l-7),M(0,l-3)))+1)),r,f[0]-r,j,h[1],h[2],l>1?o/(l-1):1,R+T,c,h[0]-c,L((v+1)/(a*(m7+1)))].map(z)
-let p=J.base
-for(const t of J.trees)p+=P(t,X)
+let p=8.4432
+for(const t of J)p+=P(t,X)
 return p
 })
 g.forEach((x,i)=>{if(+x.visits<25e3)Q.push(G(pr[i],+x.visits||0))})
@@ -101,9 +106,9 @@ Q.sort((a,b)=>b-a)
 let K=0
 if(Q.length){
 let v=[e,y,Q[0]],nf=v.filter(isFinite).length
-let ll=[B.mu.none,B.mu.quiet,B.mu.normal,B.mu.viral].map(m=>{let s=0;for(let j=0;j<3;j++)if(isFinite(v[j]))s-=.5*((v[j]-m[j])/B.sds[j])**2;return s/2})
+let ll=[[-.025152,.052741,-.69978],[-.010358,.10229,-.22833],[-.00013716,.14734,.20298],[.025088,.20861,.76584]].map(m=>{let s=0;for(let j=0;j<3;j++)if(isFinite(v[j]))s-=.5*((v[j]-m[j])/[.0025,.014,.16][j])**2;return s/2})
 let mx=M(...ll),w=ll.map((l,i)=>[2/17,6/17,3/17,6/17][i]*Math.exp(l-mx)),Z=w[0]+w[1]+w[2]+w[3],P=w.map(x=>x/Z)
-let R=C(Q.map(m=>.5*(1+erf(m/B.sigma/Math.SQRT2)))),bv=nf>1?5*P[0]:-1
+let R=C(Q.map(m=>.5*(1+erf(m/.71461/Math.SQRT2)))),bv=nf>1?5*P[0]:-1
 K=nf>1?0:1
 for(let k=1;k<=N(10,Q.length);k++){let u=P[1]*R[0][k]+P[2]*R[1][k]+P[3]*R[2][k];if(u>bv+1e-12){bv=u;K=k}}
 }
